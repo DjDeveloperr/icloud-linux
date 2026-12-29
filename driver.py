@@ -800,6 +800,8 @@ class ICloudSyncEngine:
         # plain Lock that self-deadlocks against a frame that can never resume.
         self.shutdown_lock = threading.RLock()
         self.is_shutdown = False
+        self._needs_initial_crawl = False
+        self._seeded_dirs = set()
         # PyiCloud downloads appear sensitive to concurrent use of one session.
         self.download_semaphore = threading.Semaphore(1)
 
@@ -818,18 +820,81 @@ class ICloudSyncEngine:
             if self.warmup_mode == "background" or self.pins:
                 self._schedule_all_unhydrated()
         else:
-            self.logger.info("Persistent cache not initialized yet; performing first remote crawl")
+            self.logger.info("Persistent cache not initialized yet; seeding root and crawling in background")
             if not self.paused:
-                self.run_cycle()
-            if self.warmup_mode == "background" or self.pins:
-                self._schedule_all_unhydrated()
+                self._seed_directory_listing("/")
+                self._needs_initial_crawl = True
+                self.publish(sync_state="syncing", last_error=None)
         if self.auto_sync:
             self._start_background_threads()
         else:
+            if self._needs_initial_crawl and not self.paused:
+                t = threading.Thread(
+                    target=self._initial_crawl_once,
+                    name="icloud-initial-crawl",
+                    daemon=True,
+                )
+                t.start()
+                self.threads.append(t)
             self.logger.info(
                 "auto_sync disabled — background upload/refresh threads not started. "
                 "Use 'icloudctl sync' to trigger a one-shot refresh on demand."
             )
+
+    def _initial_crawl_once(self):
+        self._needs_initial_crawl = False
+        self.run_cycle()
+        if self.warmup_mode == "background" or self.pins:
+            self._schedule_all_unhydrated()
+
+    def _seed_directory_listing(self, path="/"):
+        path = normalize_icloud_path(path)
+        if path in self._seeded_dirs or self.paused or self.stop_event.is_set():
+            return
+        self._seeded_dirs.add(path)
+        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="icloud-seed")
+        try:
+            node = self.api.drive.root if path == "/" else self._remote_node_for_path(path)
+            if node is None:
+                return
+            future = executor.submit(lambda folder: list(folder.get_children(True)), node)
+            children = future.result(timeout=30)
+            with self.mutation_lock:
+                for child in children:
+                    name = child.name
+                    if not name or name in (".", "..") or "/" in name or "\x00" in name:
+                        continue
+                    child_path = os.path.join(path, name)
+                    if not self._path_allowed(child_path):
+                        continue
+                    existing = self.state.get_entry(child_path)
+                    if existing and (existing["dirty"] or existing["tombstone"]):
+                        continue
+                    meta = self._node_to_meta(child, child_path)
+                    if not meta.get("remote_drivewsid"):
+                        continue
+                    if self._is_directory_type(meta["type"]):
+                        self.mirror.ensure_dir(child_path)
+                        hydrated = True
+                    else:
+                        if not (existing and existing["hydrated"]):
+                            self.mirror.materialize_placeholder(child_path, meta["size"], meta["mtime"])
+                        hydrated = bool(existing and existing["hydrated"]) or meta["size"] == 0
+                    self.state.upsert_entry(
+                        {
+                            **meta,
+                            "hydrated": hydrated,
+                            "dirty": False,
+                            "tombstone": False,
+                            "synced_path": child_path,
+                        }
+                    )
+        except Exception as exc:
+            self._note_auth_failure(exc)
+            self._seeded_dirs.discard(path)
+            self.logger.warning("Shallow seed failed for %s (%s)", path, type(exc).__name__)
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
 
     def _start_background_threads(self):
         upload_thread = threading.Thread(target=self._upload_loop, name="icloud-upload", daemon=True)
@@ -1398,8 +1463,12 @@ class ICloudSyncEngine:
         self.refresh_now_event.set()
 
     def _refresh_loop(self):
-        if self.started_with_cache and not self.paused and not self.battery_saver:
+        initial = self._needs_initial_crawl
+        if (self.started_with_cache or initial) and not self.paused and (initial or not self.battery_saver):
+            self._needs_initial_crawl = False
             self.run_cycle()
+            if initial and (self.warmup_mode == "background" or self.pins):
+                self._schedule_all_unhydrated()
         while not self.stop_event.is_set():
             manual = self.refresh_now_event.wait(self.remote_refresh_interval_seconds)
             self.refresh_now_event.clear()
@@ -2023,7 +2092,17 @@ class ICloudFS(Fuse):
             return -errno.ENOENT
 
         self._log_file_op("readdir", path, level=logging.DEBUG)
-        entries = [".", ".."] + sorted(self.mirror.listdir(path))
+        names = self.mirror.listdir(path)
+        if (
+            not names
+            and self.sync_engine is not None
+            and self._is_authenticated()
+            and self.sync_engine.health.get("last_sync_ts") is None
+            and normalize_icloud_path(path) not in self.sync_engine._seeded_dirs
+        ):
+            self.sync_engine._seed_directory_listing(path)
+            names = self.mirror.listdir(path)
+        entries = [".", ".."] + sorted(names)
         for entry in entries:
             yield fuse.Direntry(entry)
 
