@@ -24,15 +24,16 @@ iOS 26 beta workaround:
 """
 import os
 import sys
-import yaml
+import getpass
+import json
+import re
+import time
+import control
+from settings import (ControlError, auth_failure, cache_path, credential,
+                      load_config, record_auth, save_config)
 import requests
 from pyicloud import PyiCloudService
 from pyicloud.exceptions import PyiCloud2FARequiredException
-
-
-def load_config(path):
-    with open(path, "r", encoding="utf-8") as f:
-        return yaml.safe_load(f) or {}
 
 
 def get_partition():
@@ -43,8 +44,11 @@ def get_partition():
         "Referer": "https://www.icloud.com/",
         "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
     })
-    r = s.post("https://setup.icloud.com/setup/ws/1/validate", json={})
-    return r.headers.get("x-apple-user-partition")
+    try:
+        r = s.post("https://setup.icloud.com/setup/ws/1/validate", json={}, timeout=10)
+        return r.headers.get("x-apple-user-partition")
+    except requests.RequestException:
+        return None
 
 
 def print_auth_diagnostics(api):
@@ -147,21 +151,23 @@ def main():
     debug = "--debug" in args
     accept_terms = "--accept-terms" in args
 
-    cfg = load_config(config_path)
+    cfg = load_config(config_path, migrate=True)
     username = cfg.get("username")
-    password = cfg.get("password")
+    if not username:
+        raise ControlError("missing_apple_id")
+    password = credential("lookup", username) or getpass.getpass("Apple ID password: ")
     cookie_dir = os.path.expanduser(
         cfg.get("cookie_dir", "~/.config/icloud-linux/cookies")
     )
     os.makedirs(cookie_dir, exist_ok=True)
 
-    if not username or not password:
-        print("Missing username/password in config.", file=sys.stderr)
+    if not password:
+        print("Missing Apple ID password.", file=sys.stderr)
         sys.exit(1)
 
     print("Detecting Apple account partition...")
     partition = get_partition()
-    if partition:
+    if partition and partition.isdigit():
         endpoint = f"https://p{partition}-setup.icloud.com/setup/ws/1"
         print(f"Partition {partition} → {endpoint}")
     else:
@@ -202,12 +208,16 @@ def main():
     print(f"\nrequires_2fa:  {api.requires_2fa}")
     print(f"is_trusted:    {api.is_trusted_session}")
 
-    if api.requires_2fa:
+    if api.requires_2fa or api.requires_2sa or not api.is_trusted_session:
         print("\nAuthentication incomplete — still requires 2FA.", file=sys.stderr)
         print("If you saw a push popup instead of a numeric code, try:", file=sys.stderr)
         print("  ./icloudctl auth --force-sms", file=sys.stderr)
         sys.exit(1)
 
+    credential("store", username, password)
+    cfg.pop("signed_out", None)
+    save_config(cfg, config_path)
+    record_auth(username, "authenticated")
     print("\nAUTH_OK")
     print(f"Session saved to: {cookie_dir}")
 
@@ -215,5 +225,120 @@ def main():
         print(f"Authenticated as: {api.data['dsInfo'].get('appleId', '?')}")
 
 
+def check_account(cfg, username):
+    previous = cfg.get("username")
+    if not username or any(c.isspace() for c in username):
+        raise ControlError("invalid_apple_id")
+    if previous and previous.casefold() != username.casefold() and (
+        cache_path(cfg) / "state.sqlite3"
+    ).exists():
+        raise ControlError("account_cache_mismatch")
+
+
+def session_login(username, cookie_dir, password=None, *, use_secret=True):
+    """pyicloud checks the persistent session before attempting password login."""
+    os.makedirs(cookie_dir, mode=0o700, exist_ok=True)
+    partition = get_partition()
+    def connect(secret):
+        api = PyiCloudService(username, secret, cookie_directory=cookie_dir, authenticate=False)
+        if partition and partition.isdigit():
+            api._setup_endpoint = f"https://p{partition}-setup.icloud.com/setup/ws/1"
+        try:
+            api.authenticate()
+        except PyiCloud2FARequiredException:
+            pass
+        return api
+
+    from pyicloud.exceptions import PyiCloudFailedLoginException
+    try:
+        return connect(password)
+    except PyiCloudFailedLoginException:
+        if password is not None or not use_secret:
+            raise
+        stored = credential("lookup", username)
+        if not stored:
+            raise
+        return connect(stored)
+
+
+def auth_worker(username, password, emit):
+    """Keep the live pyicloud challenge (including its websocket) for verify-2fa."""
+    cfg = load_config(migrate=True)
+    check_account(cfg, username)
+    if not password:
+        raise ControlError("missing_password")
+    cookie_dir = os.path.expanduser(cfg.get("cookie_dir", "~/.config/icloud-linux/cookies"))
+
+    def result(state, error=None):
+        record_auth(username, state)
+        data = {"ok": not error, "auth_state": state, "apple_id": username}
+        if error:
+            data["error"] = error
+        return data
+
+    def finish():
+        if api.requires_2fa or api.requires_2sa or not api.is_trusted_session:
+            return result("needs_2fa", "verification_incomplete")
+        current = load_config(migrate=True)
+        check_account(current, username)
+        current.update(username=username, signed_out=False)
+        save_config(current)
+        stored = bool(credential("store", username, password))
+        return dict(result("authenticated"), credential_stored=stored)
+
+    def verify(message):
+        if message.get("command") == "cancel":
+            return result("signed_out")
+        code = message.get("code", "")
+        if not re.fullmatch(r"[0-9]{6}", code):
+            raise ControlError("invalid_code_format")
+        try:
+            if not api.validate_2fa_code(code):
+                return result("needs_2fa", "invalid_code")
+            if not api.is_trusted_session:
+                api.trust_session()
+            return finish()
+        except Exception as exc:
+            return result(auth_failure(exc), "verification_failed")
+
+    with control.listener("auth") as sock:
+        try:
+            api = session_login(username, cookie_dir, password)
+            if not api.requires_2fa and not api.requires_2sa:
+                emit(finish())
+                return
+            if not api.requires_2fa:
+                emit(result("needs_2fa", "legacy_2sa_required"))
+                return
+            api.request_2fa_code()
+            emit(dict(result("needs_2fa"), delivery=api.two_factor_delivery_method))
+        except Exception as exc:
+            emit(result(auth_failure(exc), "sign_in_failed"))
+            return
+        deadline = time.monotonic() + 300
+        while time.monotonic() < deadline:
+            sock.settimeout(max(0.01, deadline - time.monotonic()))
+            try:
+                response = control.serve_one(sock, verify)
+            except TimeoutError:
+                break
+            if response.get("error") == "invalid_code_format":
+                continue
+            # A bridge challenge may be single-use, including on rejection.
+            return
+        record_auth(username, "expired")
+
+
 if __name__ == "__main__":
-    main()
+    os.umask(0o077)
+    if sys.argv[1:2] == ["--worker"]:
+        def emit(data):
+            print(json.dumps(data), flush=True)
+        try:
+            auth_worker(sys.argv[2], sys.stdin.readline().rstrip("\r\n"), emit)
+        except ControlError as exc:
+            emit({"ok": False, "error": str(exc)})
+        except Exception:
+            emit({"ok": False, "error": "sign_in_failed"})
+    else:
+        main()

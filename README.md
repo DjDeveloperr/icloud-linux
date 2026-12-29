@@ -159,9 +159,19 @@ What they do:
 - `logs`: tails the service logs
 - `doctor`: checks common setup issues
 - `hydrate`: blocks until all eligible files (per `sync_paths` / `exclude_paths`) are fully downloaded locally. Use this before copying files to ensure nothing triggers a mid-copy download. `--dry-run` shows what would be downloaded without actually downloading.
-- `sync`: triggers an on-demand remote metadata sync in the running driver (sends SIGUSR1, waits for completion). Useful when `auto_sync: false` is set.
-- `clear-cache`: deletes the local mirror and sync database, then rebuilds them on next start
+- `sync`: uploads pending changes, then refreshes metadata through the running driver. A partial crawl or failed upload returns a nonzero exit code.
+- `clear-cache`: evicts verified clean file contents through the running driver and keeps the sync database
 - `uninstall`: removes the generated user service
+
+## Native app integration and password migration
+
+See [the JSON API contract](CLI.md) for types, errors and service lifecycle.
+
+Run `./icloudctl migrate-credentials --json` to migrate a legacy YAML password explicitly.
+Driver startup, interactive auth and configuration saves also migrate it. A private
+atomic write strips the password even if Linux Secret Service is unavailable.
+In that case, sign in again when the saved session expires. Keep the existing
+cookie directory. Status and config reads never run migration.
 
 ## What Happens After You Start It
 
@@ -253,7 +263,7 @@ The project keeps its local state here:
 - Local mirror: `~/.cache/icloud-linux/mirror`
 - Sync state database: `~/.cache/icloud-linux/state.sqlite3`
 - Logs: `~/.local/state/icloud-linux/icloud.log`
-- On-demand sync marker: `~/.local/state/icloud-linux/sync_done`
+- Driver socket and health snapshots in `~/.local/state/icloud-linux/`
 
 ## What "Sync Engine" Means Here
 
@@ -299,7 +309,7 @@ When running under systemd (no TTY), a failed auth parks the service in unauthen
 ./icloudctl restart
 ```
 
-### I want to rebuild everything locally
+### I want to free local cache space
 
 Run:
 
@@ -307,7 +317,7 @@ Run:
 ./icloudctl clear-cache
 ```
 
-That removes the local mirror and sync database. The next start will rebuild them from iCloud.
+Dirty files, local-only files, conflicts and offline pins stay on disk. Evicted contents download on demand or during background warmup.
 
 ### I want to confirm it is using the local cache
 
@@ -338,4 +348,4 @@ This reports how many files are already local vs need downloading, without downl
 - Warmup downloads are intentionally conservative because iCloud file downloads are sensitive to aggressive parallelism.
 - The generated systemd unit is created by `./icloudctl`; the repo does not rely on checked-in service files anymore.
 - This project currently targets a user-level systemd service, not a system-wide root service.
-- When `auto_sync: false`, the SIGUSR1 signal triggers a one-shot sync in the background; `icloudctl sync` handles sending that signal and waiting for completion.
+- The service accepts SIGUSR1 for a one-shot sync. The CLI uses a private Unix socket for a separate response to each request.

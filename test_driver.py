@@ -11,7 +11,7 @@ import threading
 import unittest
 from unittest.mock import Mock
 
-from driver import ICloudFS, ICloudSyncEngine, LocalMirror, SyncState
+from driver import RemoteSnapshot, ICloudFS, ICloudSyncEngine, LocalMirror, SyncState
 from pyicloud.exceptions import PyiCloudAPIResponseException, PyiCloudFailedLoginException
 
 
@@ -29,6 +29,7 @@ class DriverStateTests(unittest.TestCase):
         self.state = SyncState(os.path.join(self.root, "state.sqlite3"))
 
     def tearDown(self):
+        self.state.conn.close()
         shutil.rmtree(self.root)
 
     def test_mirror_read_write_truncate(self):
@@ -255,6 +256,7 @@ class DriverStateTests(unittest.TestCase):
 
         migrated = SyncState(legacy_db)
         columns = migrated.conn.execute("PRAGMA table_info(entries)").fetchall()
+        migrated.conn.close()
 
         self.assertIn("remote_shareid", {column["name"] for column in columns})
 
@@ -273,6 +275,7 @@ class OfflineCacheModeTests(unittest.TestCase):
         self.fs.sync_engine = None
 
     def tearDown(self):
+        self.state.conn.close()
         shutil.rmtree(self.root)
 
     def test_hydrated_cached_file_is_readable_without_session(self):
@@ -348,6 +351,7 @@ class RemoteSnapshotRaceTests(unittest.TestCase):
 
     def tearDown(self):
         self.engine.shutdown()
+        self.state.conn.close()
         shutil.rmtree(self.root)
 
     def _add_clean_remote_file(self, path, last_synced_at):
@@ -371,7 +375,9 @@ class RemoteSnapshotRaceTests(unittest.TestCase):
     def test_snapshot_does_not_remove_file_synced_after_crawl_started(self):
         self._add_clean_remote_file("/new.txt", last_synced_at=200)
 
-        self.engine._apply_remote_snapshot({}, crawl_started_at=200)
+        snapshot = RemoteSnapshot()
+        snapshot.complete.add("/")
+        self.engine._apply_remote_snapshot(snapshot, crawl_started_at=200)
 
         self.assertIsNotNone(self.state.get_entry("/new.txt"))
         self.assertTrue(self.mirror.exists("/new.txt"))
@@ -379,7 +385,9 @@ class RemoteSnapshotRaceTests(unittest.TestCase):
     def test_snapshot_still_removes_file_synced_before_crawl_started(self):
         self._add_clean_remote_file("/old.txt", last_synced_at=199)
 
-        self.engine._apply_remote_snapshot({}, crawl_started_at=200)
+        snapshot = RemoteSnapshot()
+        snapshot.complete.add("/")
+        self.engine._apply_remote_snapshot(snapshot, crawl_started_at=200)
 
         self.assertIsNone(self.state.get_entry("/old.txt"))
         self.assertFalse(self.mirror.exists("/old.txt"))
@@ -454,6 +462,7 @@ class SyncEngineStartupTests(unittest.TestCase):
         self.engine._reconcile_persistent_cache = Mock()
 
     def tearDown(self):
+        self.state.conn.close()
         shutil.rmtree(self.root)
 
     def test_start_uses_persistent_cache_without_initial_scan(self):
@@ -693,6 +702,7 @@ class SyncEngineStartupTests(unittest.TestCase):
             upload_state["prefix"] = stream.read(5)
 
         parent_node = Mock()
+        parent_node.get_children.return_value = []
         parent_node.upload.side_effect = capture_upload
         self.engine._ensure_remote_parent = Mock(return_value=parent_node)
         self.engine.ensure_local_file = Mock()
@@ -741,6 +751,7 @@ class ICloudFSPathPolicyTests(unittest.TestCase):
 
     def tearDown(self):
         self.engine.shutdown()
+        self.state.conn.close()
         shutil.rmtree(self.root)
 
     def _add_entry(self, path, entry_type="file", content=b"existing"):

@@ -9,8 +9,8 @@ Usage:
 """
 
 import hashlib, logging, os, sqlite3, sys, tempfile, shutil, time
-import yaml, requests as _req
-from pyicloud import PyiCloudService
+from settings import load_config
+from auth import session_login
 
 logging.basicConfig(
     level=logging.INFO,
@@ -20,14 +20,16 @@ logging.basicConfig(
 log = logging.getLogger("hydrate")
 
 CONFIG_PATH = os.path.expanduser("~/.config/icloud-linux/config.yaml")
-config      = yaml.safe_load(open(CONFIG_PATH))
+config      = load_config(CONFIG_PATH, migrate=True)
+if config.get("signed_out"):
+    raise SystemExit("Signed out")
 
 CACHE_DIR   = os.path.expanduser(config["cache_dir"])
 MIRROR_ROOT = os.path.join(CACHE_DIR, "mirror")
 DB_PATH     = os.path.join(CACHE_DIR, "state.sqlite3")
 COOKIE_DIR  = os.path.expanduser(config.get("cookie_dir", "~/.config/icloud-linux/cookies"))
 USERNAME    = config["username"]
-PASSWORD    = config["password"]
+
 
 TARGET = sys.argv[1] if len(sys.argv) > 1 else "/Downloads/Move2"
 if not TARGET.startswith("/"):
@@ -37,13 +39,7 @@ log.info("Target: %s", TARGET)
 
 # ── Auth ─────────────────────────────────────────────────────────────────────
 log.info("Authenticating as %s ...", USERNAME)
-_r = _req.post("https://setup.icloud.com/setup/ws/1/validate", json={})
-_partition = _r.headers.get("x-apple-user-partition")
-api = PyiCloudService(USERNAME, PASSWORD,
-                      cookie_directory=COOKIE_DIR, authenticate=False)
-if _partition:
-    api._setup_endpoint = f"https://p{_partition}-setup.icloud.com/setup/ws/1"
-api.authenticate()
+api = session_login(USERNAME, COOKIE_DIR)
 if api.requires_2fa or api.requires_2sa:
     raise RuntimeError("2FA required - run ./icloudctl auth first")
 log.info("Auth OK")
